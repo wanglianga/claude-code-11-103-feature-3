@@ -1,6 +1,7 @@
 package com.medwaste.seed;
 
 import com.medwaste.common.Db;
+import com.medwaste.split.SplitService;
 import org.springframework.boot.ApplicationArguments;
 import org.springframework.boot.ApplicationRunner;
 import org.springframework.core.annotation.Order;
@@ -18,20 +19,32 @@ import java.util.Map;
 @Order(10)
 public class SeedService implements ApplicationRunner {
     private final Db db;
+    private final SplitService splitService;
 
-    public SeedService(Db db) {
+    public SeedService(Db db, SplitService splitService) {
         this.db = db;
+        this.splitService = splitService;
     }
 
     @Override
     public void run(ApplicationArguments args) {
         Integer cnt = db.jdbc().queryForObject("SELECT count(*) FROM orgs", Integer.class);
-        if (cnt == null || cnt == 0) reset();
+        if (cnt == null || cnt == 0) {
+            reset();
+            return;
+        }
+        // 旧数据卷升级：表已由 schema.sql 建好，若还没有 feature-3 分流样例则补播
+        Integer cases = db.jdbc().queryForObject("SELECT count(*) FROM delegation_cases", Integer.class);
+        if (cases == null || cases == 0) {
+            splitService.seedCanonical();
+        }
     }
 
     public synchronized void reset() {
         db.update("""
                 TRUNCATE TABLE
+                  sub_mandate_receipts, pickup_claim_items, pickup_claims, sub_mandates,
+                  vehicle_capacity_reservations, plant_commitments, delegation_packages, delegation_cases,
                   custody_events, review_tasks, disposal_receipts, disposal_batches,
                   mandates, plant_receipts, discrepancies, weight_records,
                   manifest_items, manifests, pallet_loads, pallets, box_rounds,
@@ -40,6 +53,8 @@ public class SeedService implements ApplicationRunner {
                 RESTART IDENTITY CASCADE
                 """);
         seed();
+        // feature-3 规范样例（稳定编号的三个 40kg 完整箱 + X/Y 厂窗口 + 两车 + 原清单/领取权）
+        splitService.seedCanonical();
     }
 
     private long org(String code, String name, String type) {

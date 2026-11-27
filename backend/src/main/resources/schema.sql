@@ -340,3 +340,211 @@ CREATE TABLE IF NOT EXISTS box_returns (
   by_name              VARCHAR(60),
   created_at           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- ============================================================================
+-- feature-3：收运委托分流与重新确认办理
+-- 以“完整包件（箱）集合”为单位，不按抽象重量段办理，禁止开箱分装。
+-- 原委托保存完整包件集合 / 接收承诺 / 处理窗口 / 完成期限；
+-- 能力变化只让受影响的未执行包件进入重约，已实接/完成包件保留真实去向。
+-- ============================================================================
+
+-- 允许“尚未交车、先约定接收承诺与窗口”的收运委托（原 0-1 委托均在交车时生成，manifest 非空）
+ALTER TABLE mandates ALTER COLUMN manifest_id DROP NOT NULL;
+ALTER TABLE mandates ALTER COLUMN manifest_code DROP NOT NULL;
+ALTER TABLE mandates ADD COLUMN IF NOT EXISTS feature3 BOOLEAN NOT NULL DEFAULT FALSE;
+
+-- 委托分流办理案（与原委托 1:1，保存完整包件集合快照、截止时间等）
+CREATE TABLE IF NOT EXISTS delegation_cases (
+  id                     BIGSERIAL PRIMARY KEY,
+  code                   VARCHAR(40) UNIQUE NOT NULL,   -- 分流办理单号 FL-...
+  mandate_id             BIGINT REFERENCES mandates(id),
+  mandate_code           VARCHAR(40) UNIQUE NOT NULL,    -- 原委托 WT-...
+  hospital_org_id        BIGINT,
+  hospital_name          VARCHAR(120),
+  title                  VARCHAR(200),
+  deadline_minutes       INT NOT NULL DEFAULT 960,       -- 完成期限（当日分钟）16:00=960
+  deadline_label         VARCHAR(10) NOT NULL DEFAULT '16:00',
+  day_label              VARCHAR(20) NOT NULL DEFAULT 'D日',
+  status                 VARCHAR(30) NOT NULL DEFAULT 'OPEN',
+  -- OPEN（全部未执行/可安排）/ PARTIAL（部分已接收或完成）/ REBOOKING（存在待重新确认部分）
+  -- / ALL_RECEIVED / DONE（全部完成回执有效）/ CLOSED
+  original_plant_code    VARCHAR(40),
+  capacity_note          VARCHAR(600),
+  canonical              BOOLEAN NOT NULL DEFAULT FALSE,
+  created_by_name        VARCHAR(60),
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- 委托包件集合：一行一个完整箱（本功能不允许开箱拆分）
+CREATE TABLE IF NOT EXISTS delegation_packages (
+  id                          BIGSERIAL PRIMARY KEY,
+  case_id                     BIGINT NOT NULL REFERENCES delegation_cases(id) ON DELETE CASCADE,
+  mandate_code                VARCHAR(40) NOT NULL,
+  box_code                    VARCHAR(40) NOT NULL,
+  round_no                    INT,
+  qr_code                     VARCHAR(80),
+  seq                         INT NOT NULL DEFAULT 0,
+  weight_kg                   NUMERIC(10,3) NOT NULL,     -- 单包件重量（样例 40kg）
+  indivisible                 BOOLEAN NOT NULL DEFAULT TRUE,
+  -- PENDING_UNSHIPPED 仍在医院未装运 / LOADED 已装车（未远程交车）/ SHIPPED 在途已交车 /
+  -- RECEIVED 厂已接收 / PENDING_DISPOSAL 待处置 / COMPLETED 已完成（有效回执）
+  fulfillment_status          VARCHAR(30) NOT NULL DEFAULT 'PENDING_UNSHIPPED',
+  loaded_claim_code           VARCHAR(40),
+  active_sub_mandate_code     VARCHAR(40),
+  final_plant_code            VARCHAR(40),
+  completion_receipt_code     VARCHAR(40),
+  onsite_handovers            JSONB NOT NULL DEFAULT '[]'::jsonb,
+  updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  UNIQUE(case_id, box_code)
+);
+CREATE INDEX IF NOT EXISTS idx_dpkg_mandate ON delegation_packages(mandate_code);
+CREATE INDEX IF NOT EXISTS idx_dpkg_status ON delegation_packages(fulfillment_status);
+
+-- 接收承诺 / 能力与处理窗口（厂 × 委托 × 窗口；记录承诺占用）
+CREATE TABLE IF NOT EXISTS plant_commitments (
+  id                     BIGSERIAL PRIMARY KEY,
+  code                   VARCHAR(40) UNIQUE NOT NULL,    -- CN-...
+  case_id                BIGINT REFERENCES delegation_cases(id) ON DELETE CASCADE,
+  mandate_code           VARCHAR(40),
+  sub_mandate_code       VARCHAR(40),
+  plant_org_id           BIGINT,
+  plant_code             VARCHAR(40) NOT NULL,          -- X / Y
+  plant_name             VARCHAR(120),
+  kind                   VARCHAR(20) NOT NULL DEFAULT 'ORIGINAL', -- ORIGINAL / ALTERNATE / NEW
+  slot_minutes           INT NOT NULL,                   -- 720=12:00, 840=14:00
+  slot_label             VARCHAR(10) NOT NULL,
+  process_minutes        INT NOT NULL DEFAULT 60,
+  finish_minutes         INT,
+  finish_label           VARCHAR(10),
+  receive_capacity_kg    NUMERIC(10,3) NOT NULL,         -- 该窗口总接收能力 80
+  reserved_for_mandate_kg NUMERIC(10,3) NOT NULL DEFAULT 0, -- 为该委托保留 80
+  allocated_kg           NUMERIC(10,3) NOT NULL DEFAULT 0,    -- 已分配/承诺占用
+  status                 VARCHAR(20) NOT NULL DEFAULT 'OFFERED',
+  -- OFFERED 可承诺 / HELD 方案预占 / CONFIRMED 接收方已确认 / RELEASED 已释放 / FULFILLED 已履行
+  created_at             TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_commit_case ON plant_commitments(case_id);
+
+-- 车辆本趟对该委托的载量预留（两辆合格车，各 80kg）
+CREATE TABLE IF NOT EXISTS vehicle_capacity_reservations (
+  id                     BIGSERIAL PRIMARY KEY,
+  case_id                BIGINT NOT NULL REFERENCES delegation_cases(id) ON DELETE CASCADE,
+  vehicle_code           VARCHAR(40) NOT NULL,
+  transporter_org_code   VARCHAR(40),
+  driver_name            VARCHAR(60),
+  qualified              BOOLEAN NOT NULL DEFAULT TRUE,
+  capacity_kg            NUMERIC(10,3) NOT NULL DEFAULT 80,
+  reserved_kg            NUMERIC(10,3) NOT NULL DEFAULT 80,
+  trip_no                INT NOT NULL DEFAULT 1,
+  occupied_by_sub_code   VARCHAR(40),
+  UNIQUE(case_id, vehicle_code, trip_no)
+);
+
+-- 子委托：把一个“完整包件集合”委托给一个接收方，独立授权/运输/签收
+CREATE TABLE IF NOT EXISTS sub_mandates (
+  id                          BIGSERIAL PRIMARY KEY,
+  code                        VARCHAR(40) UNIQUE NOT NULL, -- ZW-...
+  case_id                     BIGINT NOT NULL REFERENCES delegation_cases(id) ON DELETE CASCADE,
+  parent_mandate_code         VARCHAR(40) NOT NULL,
+  seq                         INT NOT NULL DEFAULT 1,
+  title                       VARCHAR(200),
+  route_kind                  VARCHAR(24) NOT NULL DEFAULT 'ORIGINAL_BATCH',
+  -- ORIGINAL_BATCH 原厂分批 / DIVERSION_NEW_PLANT 改委托另一合格厂
+  plant_org_id                BIGINT,
+  plant_code                  VARCHAR(40) NOT NULL,
+  plant_name                  VARCHAR(120),
+  transporter_org_id          BIGINT,
+  transporter_name            VARCHAR(120),
+  vehicle_code                VARCHAR(40),
+  vehicle_capacity_kg         NUMERIC(10,3) DEFAULT 80,
+  trip_no                     INT NOT NULL DEFAULT 1,
+  commitment_code             VARCHAR(40),
+  slot_minutes                INT,
+  slot_label                  VARCHAR(10),
+  process_minutes             INT DEFAULT 60,
+  finish_minutes              INT,
+  finish_label                VARCHAR(10),
+  package_codes               JSONB NOT NULL DEFAULT '[]'::jsonb,
+  package_count               INT NOT NULL DEFAULT 0,
+  total_kg                    NUMERIC(10,3) NOT NULL DEFAULT 0,
+  status                      VARCHAR(30) NOT NULL DEFAULT 'DRAFT',
+  -- DRAFT 医院拟定尚未发出（可撤销）/ ISSUED 已发出待确认 / PENDING_CONFIRM 同义 /
+  -- CONFIRMED 新接收方已确认（旧承诺仍在，批准时才切换领取权）/
+  -- APPROVED 改委托已批准（原子核对未装运+撤旧领取权）/ CLAIM_ACTIVE 已生成有效领取清单 /
+  -- IN_TRANSIT 已交车在途 / RECEIVED 已接收 / PENDING_DISPOSAL 待处置 / COMPLETED 完成 /
+  -- WITHDRAWN 接收方确认后撤回 / REVOKED 医院撤销未发出子委托 / CANCELLED
+  claim_code                  VARCHAR(40),
+  superseded_claim_code       VARCHAR(40),
+  issued_by_name              VARCHAR(60),
+  issued_at                   TIMESTAMPTZ,
+  confirmed_by_name           VARCHAR(60),
+  confirmed_at                TIMESTAMPTZ,
+  confirm_note                VARCHAR(400),
+  approved_by_name            VARCHAR(60),
+  approved_at                 TIMESTAMPTZ,
+  approval_note               VARCHAR(400),
+  received_by_name            VARCHAR(60),
+  received_at                 TIMESTAMPTZ,
+  pending_at                  TIMESTAMPTZ,
+  completed_at                TIMESTAMPTZ,
+  completion_receipt_code     VARCHAR(40),
+  withdraw_reason             VARCHAR(400),
+  revoked_reason              VARCHAR(400),
+  created_by_name             VARCHAR(60),
+  created_at                  TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at                  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS idx_sub_case ON sub_mandates(case_id);
+CREATE INDEX IF NOT EXISTS idx_sub_parent ON sub_mandates(parent_mandate_code);
+
+-- 领取授权 / 可领取清单（一车一清单；同一包件至多一条 ACTIVE，由部分唯一索引兜底）
+CREATE TABLE IF NOT EXISTS pickup_claims (
+  id                     BIGSERIAL PRIMARY KEY,
+  code                   VARCHAR(40) UNIQUE NOT NULL,    -- LQ-...
+  sub_mandate_code       VARCHAR(40),
+  mandate_code           VARCHAR(40),
+  transporter_org_id     BIGINT,
+  transporter_name       VARCHAR(120),
+  driver_name            VARCHAR(60),
+  vehicle_code           VARCHAR(40),
+  plant_code             VARCHAR(40),
+  list_label             VARCHAR(120),
+  core_manifest_code     VARCHAR(40),
+  package_codes          JSONB NOT NULL DEFAULT '[]'::jsonb,
+  status                 VARCHAR(20) NOT NULL DEFAULT 'ACTIVE', -- ACTIVE / REVOKED / USED / EXPIRED
+  issued_by_name         VARCHAR(60),
+  issued_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+  revoked_at             TIMESTAMPTZ,
+  revoke_reason          VARCHAR(400),
+  used_at                TIMESTAMPTZ
+);
+-- 迭代开发时旧库可能已按不含 plant_code 的定义建表，幂等补列（须在 CREATE TABLE 之后）
+ALTER TABLE pickup_claims ADD COLUMN IF NOT EXISTS plant_code VARCHAR(40);
+
+-- 领取清单明细 + 状态：部分唯一索引保证同一箱在任意时刻最多出现在一张 ACTIVE 清单
+CREATE TABLE IF NOT EXISTS pickup_claim_items (
+  id                     BIGSERIAL PRIMARY KEY,
+  claim_code             VARCHAR(40) NOT NULL,
+  box_code               VARCHAR(40) NOT NULL,
+  status                 VARCHAR(20) NOT NULL DEFAULT 'ACTIVE' -- ACTIVE / REVOKED / USED
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_active_claim_item
+  ON pickup_claim_items(box_code) WHERE status = 'ACTIVE';
+CREATE INDEX IF NOT EXISTS idx_claim_items_claim ON pickup_claim_items(claim_code);
+
+-- 子委托有效完成回执（撤回/丢失留痕，不删行）
+CREATE TABLE IF NOT EXISTS sub_mandate_receipts (
+  id                     BIGSERIAL PRIMARY KEY,
+  code                   VARCHAR(40) UNIQUE NOT NULL,    -- HZ-...
+  sub_mandate_code       VARCHAR(40) NOT NULL,
+  parent_mandate_code    VARCHAR(40) NOT NULL,
+  plant_code             VARCHAR(40),
+  package_codes          JSONB NOT NULL DEFAULT '[]'::jsonb,
+  status                 VARCHAR(20) NOT NULL DEFAULT 'VALID', -- VALID / WITHDRAWN / LOST
+  issued_by_name         VARCHAR(60),
+  issued_at              TIMESTAMPTZ NOT NULL DEFAULT now(),
+  state_changed_at       TIMESTAMPTZ,
+  reason                 VARCHAR(400)
+);
+CREATE INDEX IF NOT EXISTS idx_subrcp_parent ON sub_mandate_receipts(parent_mandate_code);

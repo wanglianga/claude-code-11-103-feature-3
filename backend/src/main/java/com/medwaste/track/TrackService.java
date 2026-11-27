@@ -4,6 +4,7 @@ import com.medwaste.common.ApiException;
 import com.medwaste.common.Db;
 import com.medwaste.common.Views;
 import com.medwaste.discrepancy.DiscrepancyService;
+import com.medwaste.split.SplitService;
 import org.springframework.stereotype.Service;
 
 import java.util.*;
@@ -16,10 +17,12 @@ import java.util.*;
 public class TrackService {
     private final Db db;
     private final DiscrepancyService discrepancyService;
+    private final SplitService splitService;
 
-    public TrackService(Db db, DiscrepancyService discrepancyService) {
+    public TrackService(Db db, DiscrepancyService discrepancyService, SplitService splitService) {
         this.db = db;
         this.discrepancyService = discrepancyService;
+        this.splitService = splitService;
     }
 
     private static final Map<String, String> PARTY_LABEL = Map.of(
@@ -74,6 +77,16 @@ public class TrackService {
         if (db.maybeOne("SELECT id FROM pallets WHERE code=?", code).isPresent()) return trackPallet(code);
         if (db.maybeOne("SELECT id FROM mandates WHERE code=?", code).isPresent()) {
             Map<String, Object> md = Views.of(db.one("SELECT * FROM mandates WHERE code=?", code));
+            // feature-3 分流委托（可能没有关联交接单）：走分流追踪视图
+            boolean feature = Boolean.TRUE.equals(md.get("feature3")) || md.get("manifestCode") == null
+                    || db.maybeOne("SELECT id FROM delegation_cases WHERE mandate_code=?", code).isPresent();
+            if (feature) {
+                var ft = splitService.trackIfFeature(code);
+                if (ft.isPresent()) return ft.get();
+            }
+            if (md.get("manifestCode") == null) {
+                throw ApiException.notFound("DELEGATION_NOT_FOUND", "委托 " + code + " 暂无关联交接单/分流办理案");
+            }
             return trackManifest((String) md.get("manifestCode"));
         }
         if (db.maybeOne("SELECT id FROM disposal_receipts WHERE code=?", code).isPresent()) {
@@ -86,6 +99,8 @@ public class TrackService {
             r.put("batch", b);
             return r;
         }
+        var splitTrack = splitService.trackIfFeature(code);
+        if (splitTrack.isPresent()) return splitTrack.get();
         throw ApiException.notFound("CODE_NOT_FOUND", "未找到与 " + code + " 相关的包件/单据");
     }
 

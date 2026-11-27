@@ -456,6 +456,226 @@ const SCENARIOS = [
         { boxQr: `${b.code}#R2`, sealCode: newSeal })
       H.check(newQr.ok, '用本轮 QR（' + b.code + '#R2）可正常领取新袋', newQr.data?.message ?? '')
     }
+  },
+
+  // ================= feature-3：收运委托分流与重新确认 =================
+
+  {
+    id: 'mandate-split-plans',
+    title: '委托分流：三包件各40kg；X一车两趟15:00 vs X80+Y40两车并发13:00；X完成80后余40改约Y，旧清单失效，全回执才结束',
+    async run(H) {
+      const tag = `SP${H.R}`.slice(0, 12)
+      const fx = must(await H.U.h.post('/api/delegations/setup', { tag }), '构造题例样例')
+      const F = fx.fixture
+      const code = fx.code
+      const boxes = F.boxCodes
+      H.eq(boxes.length, 3, '样例=三个完整箱')
+
+      const d0 = must(await H.U.h.get(`/api/delegations/${code}`), '分流案详情')
+      H.deepEq(d0.packages.map(p => Number(p.weightKg)), [40, 40, 40], '三个完整箱各 40kg（以包件集合办理，非抽象吨数）')
+      H.check(d0.packages.every(p => p.indivisible !== false), '每个包件整箱不可拆（禁止开箱分装）')
+      H.eq(d0.totalPackageCount, 3, '委托保存完整包件集合=3')
+      H.check(!!d0.mandateCode && !!d0.deadlineLabel, '原委托保存委托号与完成期限', d0.deadlineLabel)
+
+      // —— 两条路线的精确时间/资源比较 ——
+      const cmp = d0.planComparison
+      H.eq(cmp.xOnlyFinish, '15:00', '只用 X：最后 15:00 完成')
+      H.eq(cmp.splitFinish, '13:00', 'X+Y 分流：13:00 全部完成')
+      H.eq(cmp.earlierByMinutes, 120, '分流比原厂分批早 120 分钟')
+      H.eq(cmp.xOnlyVehicles, 1, 'X 路线占用 1 辆车')
+      H.eq(cmp.xOnlyTrips, 2, 'X 路线一车两趟')
+      H.eq(cmp.splitVehicles, 2, '分流路线占用 2 辆车')
+      H.eq(cmp.splitConcurrent, 2, '分流路线两车 12:00 并发')
+      H.eq(cmp.xOnlyReceivers, 1, 'X 路线只有 1 个接收方（接收关系少改）')
+      H.eq(cmp.splitReceivers, 2, '分流路线有 X、Y 两个接收方（独立授权/运输/签收）')
+      H.eq(cmp.xOnlySubMandates, 2, 'X 分批落地为 2 个同厂子委托（12:00/14:00 两炉）')
+      H.eq(cmp.splitSubMandates, 2, '分流落地为 X、Y 两个子委托')
+      const xo = d0.plans.find(p => p.id === 'X_ONLY')
+      const xy = d0.plans.find(p => p.id === 'X_Y_SPLIT')
+      H.check(xo.meetsDeadline && xy.meetsDeadline, '两条路线都满足 16:00 截止')
+      H.eq(xo.slackMinutes, 60, 'X 路线距截止余量 60 分钟（15:00→16:00）')
+      H.eq(xy.slackMinutes, 180, '分流路线距截止余量 180 分钟（13:00→16:00）')
+      H.check(xo.waitingSummary.includes('14:00') || xo.extraFurnaceWaits === 1, 'X 路线最后一箱多等 X 的 14:00 一炉')
+      H.check(xy.independentAuthorizations === true, '分流方案需要为 Y 管理独立授权')
+
+      // —— 落地 X 一车两趟：两个同厂子委托 ——
+      const inst = must(await H.U.h.post(`/api/delegations/${code}/plans/X_ONLY/instantiate`, {}), '落地 X 方案')
+      const subs = inst.subMandates
+      H.eq(subs.length, 2, '生成两个 X 子委托（80kg 12:00 / 40kg 14:00）')
+      const s80 = subs.find(s => Number(s.totalKg) === 80)
+      const s40 = subs.find(s => Number(s.totalKg) === 40)
+      H.check(!!s80 && !!s40, '存在 80kg 与 40kg 两个子委托')
+      H.eq(s80.plantCode, 'CL-X'); H.eq(s40.plantCode, 'CL-X')
+      H.eq(s80.slotLabel, '12:00'); H.eq(s40.slotLabel, '14:00')
+      H.eq(s80.vehicleCode, 'X-A1201'); H.eq(s40.vehicleCode, 'X-A1201', '两趟为同一合格车')
+      H.eq(s80.tripNo, 1); H.eq(s40.tripNo, 2)
+
+      // —— X 完成 80kg（前两箱）——
+      must(await H.U.h.post(`/api/sub-mandates/${s80.code}/issue`, {}), '发出80')
+      must(await H.U.p.post(`/api/sub-mandates/${s80.code}/confirm`, { note: 'X 确认 12:00 80kg' }), 'X确认80')
+      const ap80 = must(await H.U.h.post(`/api/sub-mandates/${s80.code}/approve`, {}), '批准80')
+      H.check(!!ap80.claimCode && ap80.status === 'APPROVED', '80kg 改委托批准并生成领取清单')
+      must(await H.U.h.post(`/api/pickup-claims/${ap80.claimCode}/handover`, {}), '80交车')
+      must(await H.U.p.post(`/api/sub-mandates/${s80.code}/receive`, { thenPending: true }), 'X接收并转待处置')
+      const done80 = must(await H.U.p.post(`/api/sub-mandates/${s80.code}/complete`, {}), '完成80')
+      H.eq(done80.status, 'COMPLETED', '第一个子委托 完成（已签有效回执）')
+      H.check(!!done80.completionReceiptCode, '80kg 子委托持有完成回执')
+
+      const m80 = must(await H.U.h.get(`/api/mandates/${F.mandateCode}`), 'X完成80后原委托')
+      H.eq(m80.status, 'ACTIVE', 'X 已完成 80kg 但三包未全完 → 原委托不结束')
+      H.deepEq(m80.delegation.unresolvedBoxCodes, [boxes[2]], '原任务未结范围恰好是剩余 40kg 的那一整箱')
+      const donePkgs = m80.delegation.packages.filter(p => p.fulfillmentStatus === 'COMPLETED')
+      H.eq(donePkgs.length, 2, '已有两个包件完成，保留真实去向 X')
+      H.check(donePkgs.every(p => p.finalPlantCode === 'CL-X' && !!p.completionReceiptCode),
+        '已完成包件记录真实去向 X 与有效回执')
+
+      // —— 余 40kg 改委托给合格备选 Y ——
+      const y = must(await H.U.h.post(`/api/delegations/${code}/sub-mandates`, {
+        plantCode: 'CL-Y', boxCodes: [boxes[2]], slotLabel: '12:00', vehicleCode: 'X-A1202'
+      }), '建 Y 子委托')
+      H.eq(Number(y.totalKg), 40, 'Y 子委托=剩余整箱 40kg（不是抽象 40kg 重量段）')
+      must(await H.U.h.post(`/api/sub-mandates/${y.code}/issue`, {}), '发出Y')
+      must(await H.U.p.post(`/api/sub-mandates/${y.code}/confirm`, {}), 'Y确认')
+      const apy = must(await H.U.h.post(`/api/sub-mandates/${y.code}/approve`, {
+        supersedeClaimCode: F.originalClaimCode
+      }), '批准改委托Y')
+      H.eq(apy.status, 'APPROVED', '改委托批准成功（原子核对未装运+撤旧领取权）')
+      H.check(!!apy.claimCode && apy.claimCode !== F.originalClaimCode, '换发 Y 的新领取清单')
+
+      // —— 旧司机持原清单到场：被拒；箱仍在医院 ——
+      const oldVerify = await H.U.h.post(`/api/pickup-claims/${F.originalClaimCode}/verify`, {})
+      H.eq(oldVerify.status, 409, '旧清单核验返回 409')
+      H.eq(oldVerify.data?.code, 'PICKUP_CLAIM_REVOKED', '错误码 PICKUP_CLAIM_REVOKED')
+      const oldScan = await H.U.t1.post(`/api/pickup-claims/${F.originalClaimCode}/scan`, { boxCode: boxes[2] })
+      H.eq(oldScan.status, 409, '旧司机扫剩余箱被拒')
+      const oldHandover = await H.U.h.post(`/api/manifests/${F.originalManifestCode}/handover`, {})
+      H.eq(oldHandover.status, 409, '旧司机走原交接单确认交车同样被阻止（不会新旧两车同取）')
+      H.check(['PICKUP_CLAIM_REVOKED', 'BOX_ALREADY_HANDED'].includes(oldHandover.data?.code),
+        '阻止码为旧领取权已撤或箱已交接', oldHandover.data?.code)
+      const trackBox = must(await H.U.pub.get(`/api/track/${boxes[2]}`), '追踪剩余箱')
+      H.eq(trackBox.custodian?.party, 'HOSPITAL', '未被旧车取走：剩余箱保管仍在医院')
+
+      // —— Y 子委托接收→待处置→完成，原委托结束 ——
+      must(await H.U.h.post(`/api/pickup-claims/${apy.claimCode}/handover`, {}), 'Y清单交车')
+      must(await H.U.p.post(`/api/sub-mandates/${y.code}/receive`, { thenPending: true }), 'Y接收待处置')
+      const yDone = must(await H.U.p.post(`/api/sub-mandates/${y.code}/complete`, {}), 'Y完成')
+      H.eq(yDone.status, 'COMPLETED', 'Y 子委托完成')
+      const mFinal = must(await H.U.h.get(`/api/mandates/${F.mandateCode}`), '最终原委托')
+      H.eq(mFinal.status, 'COMPLETED', '三个包件全部取得有效完成回执 → 原委托才 COMPLETED')
+      H.eq(mFinal.delegation.status, 'DONE', '分流办理案 DONE')
+      H.eq(mFinal.delegation.allComplete, true, 'allComplete=true')
+      const tw = must(await H.U.pub.get(`/api/track/${F.mandateCode}`), '公开追踪委托号')
+      H.eq(tw.type, 'DELEGATION', '委托号可公开追踪到分流案')
+    }
+  },
+
+  {
+    id: 'mandate-split-safeguards',
+    title: '分流安全边界：Y确认后撤回旧承诺不消失；医院撤未发出子委托；已装车须现场交接；同一箱不同时在两张有效清单',
+    async run(H) {
+      // —— Y 确认后撤回：释放 Y 占用，原厂旧承诺/旧领取权始终保留 ——
+      const fx = must(await H.U.h.post('/api/delegations/setup', { tag: `WD${H.R}`.slice(0, 12) }), '样例A')
+      const F = fx.fixture
+      const b3 = F.boxCodes[2]
+      const y = must(await H.U.h.post(`/api/delegations/${fx.code}/sub-mandates`, {
+        plantCode: 'CL-Y', boxCodes: [b3], slotLabel: '12:00', vehicleCode: 'X-A1202'
+      }), 'Y子委托')
+      must(await H.U.h.post(`/api/sub-mandates/${y.code}/issue`, {}), '发出')
+      must(await H.U.p.post(`/api/sub-mandates/${y.code}/confirm`, {}), 'Y确认')
+      let det = must(await H.U.h.get(`/api/delegations/${fx.code}`), '详情')
+      let yc = det.commitments.find(c => c.plantCode === 'CL-Y')
+      H.eq(Number(yc.allocatedKg), 40, 'Y 确认后承诺占用 40kg')
+      const wd = must(await H.U.p.post(`/api/sub-mandates/${y.code}/withdraw`, { reason: 'Y 临时炉检' }), 'Y撤回')
+      H.eq(wd.status, 'WITHDRAWN', 'Y 确认后可撤回')
+      det = must(await H.U.h.get(`/api/delegations/${fx.code}`), '撤回后详情')
+      yc = det.commitments.find(c => c.plantCode === 'CL-Y')
+      H.eq(Number(yc.allocatedKg), 0, 'Y 撤回后释放其窗口能力占用')
+      const oldClaim = must(await H.U.h.get(`/api/pickup-claims/${F.originalClaimCode}`), '原清单')
+      H.eq(oldClaim.status, 'ACTIVE', 'Y 未获改委托批准前，原厂旧清单仍 ACTIVE（旧承诺不悄悄消失）')
+      H.eq(oldClaim.activeItemCount, 3, '旧清单三个包件领取权都还在')
+      H.eq(det.hospitalNextStep.code, 'REDELEGATE_AFTER_WITHDRAW', '医院下一步=撤回后重新分流')
+
+      // 能力窗口不可超卖：整组 120kg 不能塞进 Y 12:00 的 80kg，且不能拆箱
+      const yAll = must(await H.U.h.post(`/api/delegations/${fx.code}/sub-mandates`, {
+        plantCode: 'CL-Y', boxCodes: F.boxCodes, slotLabel: '12:00'
+      }), 'Y整组')
+      must(await H.U.h.post(`/api/sub-mandates/${yAll.code}/issue`, {}), '发出整组')
+      const cap = await H.U.p.post(`/api/sub-mandates/${yAll.code}/confirm`, {})
+      H.eq(cap.status, 409, '超过 Y 窗口能力 → 409')
+      H.eq(cap.data?.code, 'COMMITMENT_CAPACITY_EXCEEDED', '错误码 COMMITMENT_CAPACITY_EXCEEDED')
+
+      // —— 医院撤销“尚未发出”的子委托 ——
+      const fx2 = must(await H.U.h.post('/api/delegations/setup', { tag: `RV${H.R}`.slice(0, 12) }), '样例B')
+      const d = must(await H.U.h.post(`/api/delegations/${fx2.code}/sub-mandates`, {
+        plantCode: 'CL-X', boxCodes: [fx2.fixture.boxCodes[0]]
+      }), '草稿子委托')
+      const rv = must(await H.U.h.post(`/api/sub-mandates/${d.code}/revoke`, { reason: '暂不发出' }), '撤销草稿')
+      H.eq(rv.status, 'REVOKED', '未发出子委托可由医院撤销 → REVOKED')
+      const issueRevoked = await H.U.h.post(`/api/sub-mandates/${d.code}/issue`, {})
+      H.eq(issueRevoked.status, 409, '已撤销子委托不能再发出')
+      const d2 = must(await H.U.h.post(`/api/delegations/${fx2.code}/sub-mandates`, {
+        plantCode: 'CL-X', boxCodes: [fx2.fixture.boxCodes[1]]
+      }), '第二个草稿')
+      must(await H.U.h.post(`/api/sub-mandates/${d2.code}/issue`, {}), '发出第二个')
+      const rvSent = await H.U.h.post(`/api/sub-mandates/${d2.code}/revoke`, {})
+      H.eq(rvSent.status, 409, '已发出子委托不能按“撤销未发出”处理')
+      H.eq(rvSent.data?.code, 'SUBMANDATE_ALREADY_SENT', '错误码 SUBMANDATE_ALREADY_SENT')
+
+      // —— 旧司机持原清单（全部仍未装运）：精确拒绝码，核心交接单护栏一致 ——
+      const fx3 = must(await H.U.h.post('/api/delegations/setup', { tag: `OD${H.R}`.slice(0, 12) }), '样例C')
+      const y3 = must(await H.U.h.post(`/api/delegations/${fx3.code}/sub-mandates`, {
+        plantCode: 'CL-Y', boxCodes: [fx3.fixture.boxCodes[2]], slotLabel: '12:00', vehicleCode: 'X-A1202'
+      }), 'Y3')
+      must(await H.U.h.post(`/api/sub-mandates/${y3.code}/issue`, {}), '发出Y3')
+      must(await H.U.p.post(`/api/sub-mandates/${y3.code}/confirm`, {}), '确认Y3')
+      const ap3 = must(await H.U.h.post(`/api/sub-mandates/${y3.code}/approve`, {}), '批准Y3')
+      const vOld = await H.U.h.post(`/api/pickup-claims/${fx3.fixture.originalClaimCode}/verify`, {})
+      H.eq(vOld.status, 409, '原清单核验 409')
+      H.eq(vOld.data?.code, 'PICKUP_CLAIM_REVOKED', 'PICKUP_CLAIM_REVOKED')
+      const coreOld = await H.U.h.post(`/api/manifests/${fx3.fixture.originalManifestCode}/handover`, {})
+      H.eq(coreOld.status, 409, '原交接单交车 409')
+      H.eq(coreOld.data?.code, 'PICKUP_CLAIM_REVOKED', '核心交接单护栏返回同一错误码')
+
+      // —— 已装车：远程改委托被拒；明确现场交接后才可改；同一箱始终至多一张 ACTIVE 清单 ——
+      const fx4 = must(await H.U.h.post('/api/delegations/setup', { tag: `LD${H.R}`.slice(0, 12) }), '样例D')
+      const box1 = fx4.fixture.boxCodes[0]
+      const x4 = must(await H.U.h.post(`/api/delegations/${fx4.code}/sub-mandates`, {
+        plantCode: 'CL-X', boxCodes: [box1], slotLabel: '12:00'
+      }), 'X4')
+      must(await H.U.h.post(`/api/sub-mandates/${x4.code}/issue`, {}), '发出X4')
+      must(await H.U.p.post(`/api/sub-mandates/${x4.code}/confirm`, {}), '确认X4')
+      const ap4 = must(await H.U.h.post(`/api/sub-mandates/${x4.code}/approve`, {}), '批准X4')
+      must(await H.U.h.post(`/api/pickup-claims/${ap4.claimCode}/load`, { boxCodes: [box1] }), '装车')
+      const y4 = must(await H.U.h.post(`/api/delegations/${fx4.code}/sub-mandates`, {
+        plantCode: 'CL-Y', boxCodes: [box1], slotLabel: '12:00'
+      }), 'Y4')
+      must(await H.U.h.post(`/api/sub-mandates/${y4.code}/issue`, {}), '发出Y4')
+      must(await H.U.p.post(`/api/sub-mandates/${y4.code}/confirm`, {}), '确认Y4')
+      const apLoaded = await H.U.h.post(`/api/sub-mandates/${y4.code}/approve`, {})
+      H.eq(apLoaded.status, 409, '已装车箱远程批准改委托 → 409')
+      H.eq(apLoaded.data?.code, 'ONSITE_HANDOVER_REQUIRED', '错误码 ONSITE_HANDOVER_REQUIRED（不能远程改成仍在医院）')
+      const stillLoaded = must(await H.U.h.get(`/api/delegations/${fx4.code}`), '被拒后状态')
+      const pkg1 = stillLoaded.packages.find(p => p.boxCode === box1)
+      H.eq(pkg1.fulfillmentStatus, 'LOADED', '被拒后仍是已装车，不会被静默改回未装运')
+
+      const onsite = await H.U.h.post(`/api/delegations/${fx4.code}/onsite-handovers`, {
+        boxCodes: [box1], mode: 'RETURN_TO_HOSPITAL', note: '原车与医院现场清点卸回'
+      })
+      H.eq(onsite.status, 200, '履行明确现场交接（卸回医院）成功')
+      const apY4 = must(await H.U.h.post(`/api/sub-mandates/${y4.code}/approve`, {}), '现场后批准Y4')
+      H.eq(apY4.status, 'APPROVED', '现场交接后可批准改委托')
+
+      // 同一箱在任意时刻至多一张 ACTIVE 领取清单：核对 X 清单该箱已撤、Y 清单该箱 ACTIVE
+      const xClaim = must(await H.U.h.get(`/api/pickup-claims/${ap4.claimCode}`), 'X清单')
+      const yClaim = must(await H.U.h.get(`/api/pickup-claims/${apY4.claimCode}`), 'Y清单')
+      const xItem = xClaim.items.find(i => i.boxCode === box1)
+      const yItem = yClaim.items.find(i => i.boxCode === box1)
+      H.eq(xItem.itemStatus, 'REVOKED', 'Y 批准时原子撤销 X 清单中该箱权限')
+      H.eq(yItem.itemStatus, 'ACTIVE', 'Y 清单中该箱为 ACTIVE')
+      const activeOnBox = [xClaim, yClaim]
+        .flatMap(c => c.items.filter(i => i.boxCode === box1 && i.itemStatus === 'ACTIVE'))
+      H.eq(activeOnBox.length, 1, '该箱同时只在一张 ACTIVE 可领取清单上（部分唯一索引兜底）')
+    }
   }
 ]
 

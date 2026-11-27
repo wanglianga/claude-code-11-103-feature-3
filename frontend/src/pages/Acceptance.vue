@@ -1,6 +1,6 @@
 <template>
   <div class="page">
-    <div class="page-title">六场景端到端验收自检</div>
+    <div class="page-title">全场景端到端验收自检（8 个基线场景 + 2 个委托分流场景）</div>
     <div class="page-sub">与命令行 <span class="mono">node verify/run.mjs</span> 共用同一份场景脚本，全部走真实 HTTP API 与 PostgreSQL 状态/事务。运行前会自动调用 <span class="mono">/api/dev/reset</span> 重建虚构基线。</div>
 
     <el-card shadow="never" style="margin-bottom:14px">

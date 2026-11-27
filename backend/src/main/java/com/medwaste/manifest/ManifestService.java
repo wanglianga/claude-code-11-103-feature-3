@@ -7,6 +7,7 @@ import com.medwaste.common.Db;
 import com.medwaste.common.Views;
 import com.medwaste.custody.CustodyService;
 import com.medwaste.discrepancy.DiscrepancyService;
+import com.medwaste.split.SplitService;
 import com.medwaste.weight.WeightService;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -21,13 +22,16 @@ public class ManifestService {
     private final CustodyService custody;
     private final DiscrepancyService discrepancies;
     private final WeightService weights;
+    private final SplitService splitGuard;
 
     public ManifestService(Db db, CustodyService custody,
-                           DiscrepancyService discrepancies, WeightService weights) {
+                           DiscrepancyService discrepancies, WeightService weights,
+                           SplitService splitGuard) {
         this.db = db;
         this.custody = custody;
         this.discrepancies = discrepancies;
         this.weights = weights;
+        this.splitGuard = splitGuard;
     }
 
     // ---------------- 视图 ----------------
@@ -305,7 +309,12 @@ public class ManifestService {
             }
         }
 
-        // 保管责任：医院 → 收运机构
+        // feature-3 分流改委托护栏：旧清单授权是否已撤、箱是否在另一张 ACTIVE 领取清单、是否已装车。
+        // 不属于任何 delegation_packages 的普通箱会在护栏内直接放行，基线两人收同一箱逻辑不受影响。
+        List<String> handoverBoxCodes = items.stream().map(it -> (String) it.get("box_code")).toList();
+        splitGuard.assertCoreManifestHandoverAllowed(code, handoverBoxCodes);
+
+        // 保管责任：医院 → 收运方
         for (Map<String, Object> it : items) {
             String boxCode = (String) it.get("box_code");
             db.update("""
